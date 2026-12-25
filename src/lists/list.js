@@ -2,6 +2,8 @@ import { Div, On } from '@base-framework/atoms';
 import { Component, Data, Jot } from '@base-framework/base';
 import { ChildHelper } from '../utils/child-helper.js';
 import { DataHelper } from '../utils/data-helper.js';
+import { LoadError } from './load-error.js';
+import { hasRows } from './load-failure.js';
 import { RowDivider } from './row-divider.js';
 
 /**
@@ -195,6 +197,9 @@ export const getSkeletonCount = (skeletonConfig, limit, fallback) =>
  * @property {string} key - The key to use to identify the items
  * @property {Array<object>} [items] - The items
  * @property {object} [emptyState] - The empty state component to show when no items
+ * @property {function|false} [errorState] - Returns the layout shown when the first page could not
+ *   be loaded, called with `(error, retry)`. Defaults to a short message with a "Try again"
+ *   button in lists with a skeleton or an emptyState. Pass `false` to show nothing.
  * @property {object} [divider] - The divider configuration
  * @property {function} rowItem - Function to render each row item
  * @property {string} [cache] - The cache name to use
@@ -392,6 +397,132 @@ export const List = Jot(
 	},
 
 	/**
+	 * Returns the layout for a failed first page, or null to show nothing.
+	 *
+	 * A list without a skeleton or an empty state was built to stay
+	 * silent when it has nothing to show, so it has no default error.
+	 *
+	 * @returns {function|null}
+	 */
+	getErrorState()
+	{
+		// @ts-ignore
+		const errorState = this.errorState;
+		if (typeof errorState === 'function')
+		{
+			return errorState;
+		}
+
+		// @ts-ignore
+		return (errorState !== false && (this.skeleton || this.emptyState))? LoadError : null;
+	},
+
+	/**
+	 * Replaces the skeleton or empty state with the error state. Lists
+	 * with rows keep them.
+	 *
+	 * @param {import('./load-failure.js').LoadError|null} error
+	 * @param {function} retry - Loads the first page again.
+	 * @returns {void}
+	 */
+	showLoadError(error, retry)
+	{
+		// @ts-ignore
+		if (!this.data || hasRows(this))
+		{
+			return;
+		}
+
+		// @ts-ignore
+		this.loadError = { error, retry };
+		// @ts-ignore
+		this.removeSkeleton();
+		// @ts-ignore
+		this.data.set({ hasItems: null, loadFailed: true });
+	},
+
+	/**
+	 * Removes the error state.
+	 *
+	 * @returns {void}
+	 */
+	clearLoadError()
+	{
+		// @ts-ignore
+		if (!this.loadError)
+		{
+			return;
+		}
+
+		// @ts-ignore
+		this.loadError = null;
+		// @ts-ignore
+		this.data.set('loadFailed', false);
+	},
+
+	/**
+	 * Builds the error state for the current load error.
+	 *
+	 * @returns {object|null}
+	 */
+	getErrorLayout()
+	{
+		// @ts-ignore
+		const errorState = this.getErrorState();
+		// @ts-ignore
+		const failure = this.loadError;
+		if (!errorState || !failure)
+		{
+			return null;
+		}
+
+		return errorState(failure.error, () =>
+		{
+			// A second click, or rows that landed since, has cleared it.
+			// @ts-ignore
+			if (this.loadError !== failure)
+			{
+				return;
+			}
+
+			// @ts-ignore
+			this.clearLoadError();
+			// @ts-ignore
+			this.showSkeleton();
+			failure.retry();
+		});
+	},
+
+	/**
+	 * Puts the skeleton rows back while the first page loads again.
+	 *
+	 * @returns {void}
+	 */
+	showSkeleton()
+	{
+		// @ts-ignore
+		const items = (this.skeleton)? this.generateSkeletonRows() : [];
+		// @ts-ignore
+		if (items.length === 0 || !this.listContainer)
+		{
+			return;
+		}
+
+		// @ts-ignore
+		this.data.attributes.items = items;
+		// @ts-ignore
+		this.data.stage.items = items;
+		// @ts-ignore
+		this.data.set({ showSkeleton: true, hasItems: true });
+		// @ts-ignore
+		this.clearIndexes();
+		// @ts-ignore
+		ChildHelper.removeAll(this.listContainer);
+		// @ts-ignore
+		ChildHelper.append(items, this.listContainer, this);
+	},
+
+	/**
 	 * This will run before the component is set up.
 	 *
 	 * @returns {void}
@@ -574,6 +705,14 @@ export const List = Jot(
 		this.data.attributes.hasItems = this.defaultHasItemValue;
 
 		/**
+		 * A persisted list loads again on its next mount.
+		 */
+		// @ts-ignore
+		this.loadError = null;
+		// @ts-ignore
+		this.data.stage.loadFailed = this.data.attributes.loadFailed = false;
+
+		/**
 		 * Free the parent key so a list created later under the same
 		 * parent can link to it.
 		 */
@@ -622,6 +761,8 @@ export const List = Jot(
 				// @ts-ignore
 				return (hasItems === false && this.emptyState)? this.emptyState() : null;
 			}),
+			// @ts-ignore
+			On('loadFailed', (loadFailed) => (loadFailed === true)? this.getErrorLayout() : null),
 			Div({
 				cache: 'listContainer',
 				// @ts-ignore
@@ -1203,6 +1344,8 @@ export const List = Jot(
 		this.defaultHasItemValue = null;
 		// @ts-ignore
 		this.hasTrailingDivider = false;
+		// @ts-ignore
+		this.clearLoadError();
 
 		/**
 		 * The skeleton rows were just removed with the rest of the DOM,
@@ -1246,6 +1389,8 @@ export const List = Jot(
 
 		// @ts-ignore
 		this.removeSkeleton();
+		// @ts-ignore
+		this.clearLoadError();
 
 		if (!Array.isArray(items))
 		{
@@ -1736,6 +1881,8 @@ export const List = Jot(
 
 		// @ts-ignore
 		this.removeSkeleton();
+		// @ts-ignore
+		this.clearLoadError();
 
 		if (!Array.isArray(items))
 		{

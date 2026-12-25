@@ -95,9 +95,10 @@ export const createXhrData = (method = 'all') =>
 					 * Answers the request the way the base XHR reports an
 					 * error (the response is false).
 					 *
+					 * @param {number} [status=0]
 					 * @returns {void}
 					 */
-					fail: () => callBack(false)
+					fail: (status = 0) => callBack(false, { status })
 				});
 			}
 		}

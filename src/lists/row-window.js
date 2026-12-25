@@ -350,8 +350,11 @@ export class RowWindow
 			if (failed === true)
 			{
 				tracker.loading = false;
+				tracker.recordFailure();
 				return;
 			}
+
+			tracker.clearFailures();
 
 			this.trimmed.pop();
 			this.putBack(list, page, Array.isArray(rows)? rows : []);

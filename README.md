@@ -128,6 +128,10 @@ For usage examples, see the JSDoc in [bi-directional-container.js](./src/lists/b
 
 All of these are off (or unchanged) by default:
 
+- **Failed loads** (every data-loading list and table body): a failed load is sent again after about 1 and 3 seconds, and scrolling cannot send it sooner. Refusals (4xx) are not sent again. If the first page still fails, the skeleton is replaced by a message with a "Try again" button. Loaded rows are never removed by a failure.
+- **`errorState: (error, retry) => layout`**: replaces that message. `error` is `{ status, retryable, xhr, response }`; pass `error.xhr` to `getRequestError` from base for a message to show. `errorState: false` shows nothing. Lists with neither a `skeleton` nor an `emptyState` show nothing by default.
+- **Custom `loadMoreItems`** functions report a failure with `callback([], null, true)`. Add `{ retryable: false }` as the fourth argument when sending it again would not help.
+- **Short pages**: scroll lists load the next page by themselves until the rows fill the scroll container.
 - **`clone: false`** (List, DataList, ScrollableList, DynamicList, table bodies): use the item objects as given instead of deep-copying every batch, so the data is kept in memory once. The caller must not mutate those objects afterwards. `setRows()` never copies, whatever `clone` is set to.
 - **`maxRows`** (ScrollableList, BiDirectionalContainer): keep at most about `maxRows` rows. Whole pages are dropped from the end opposite the loading edge and re-fetched when the user scrolls back; the scroll position is kept when rows above the viewport are removed. On DynamicList (and a plain List) the cap simply drops the oldest rows. Not applied to lists with a divider.
 - **`contentVisibility: true`** with **`rowHeight`** (default 64): adds `content-visibility:auto; contain-intrinsic-size:auto <rowHeight>px` to each row so the browser skips rendering off-screen rows without changing the DOM.

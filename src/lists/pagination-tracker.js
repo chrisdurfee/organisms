@@ -1,4 +1,17 @@
 /**
+ * The delay (ms) before the first retry of a failed load. It triples
+ * with every failure in a row, up to MAX_RETRY_DELAY.
+ *
+ * @type {number}
+ */
+const RETRY_DELAY = 1000;
+
+/**
+ * @type {number}
+ */
+const MAX_RETRY_DELAY = 30000;
+
+/**
  * PaginationTracker stores and updates pagination state.
  * Supports bi-directional cursor pagination for both backward (older)
  * and forward (newer) data fetching.
@@ -48,6 +61,93 @@ export class PaginationTracker
 		 * ledger) notice a reset without being told.
 		 */
 		this.resets = 0;
+
+		// Failed loads in a row, and when the next one may be sent.
+		this.failures = 0;
+		this.retryAt = 0;
+		this.retryTimer = null;
+
+		/**
+		 * The initial load's callback, kept until a first page lands so
+		 * a retry of it still replaces the placeholder rows.
+		 *
+		 * @type {function|null}
+		 */
+		this.firstLoad = null;
+
+		/**
+		 * Loads another page when the rows do not fill the scroll
+		 * container. Set by the scroll handlers.
+		 *
+		 * @type {function|null}
+		 */
+		this.fill = null;
+
+		// The list height the last fill was sent at.
+		this.filledHeight = 0;
+	}
+
+	/**
+	 * Counts a failed load and holds the next one back.
+	 *
+	 * @param {boolean} [retryable=true] - False waits the longest delay.
+	 * @returns {number} The delay in ms.
+	 */
+	recordFailure(retryable = true)
+	{
+		this.failures++;
+
+		const delay = (retryable)
+			? Math.min(RETRY_DELAY * Math.pow(3, this.failures - 1), MAX_RETRY_DELAY)
+			: MAX_RETRY_DELAY;
+
+		this.retryAt = performance.now() + delay;
+		return delay;
+	}
+
+	/**
+	 * Returns whether a failed load is holding back the next one.
+	 *
+	 * @returns {boolean}
+	 */
+	isWaiting()
+	{
+		return (this.failures > 0 && performance.now() < this.retryAt);
+	}
+
+	/**
+	 * Sends a failed load again after the delay, unless a load, reset or
+	 * cancel happens first. Up to a fifth is added to the delay so many
+	 * clients do not all come back at the same moment.
+	 *
+	 * @param {number} delay
+	 * @param {function} retry
+	 * @returns {void}
+	 */
+	scheduleRetry(delay, retry)
+	{
+		clearTimeout(this.retryTimer);
+		this.retryTimer = setTimeout(() =>
+		{
+			this.retryTimer = null;
+			if (!this.loading)
+			{
+				retry();
+			}
+		}, delay * (1 + Math.random() * 0.2));
+	}
+
+	/**
+	 * Forgets earlier failures and drops a waiting retry.
+	 *
+	 * @returns {void}
+	 */
+	clearFailures()
+	{
+		clearTimeout(this.retryTimer);
+		this.retryTimer = null;
+		this.failures = 0;
+		this.retryAt = 0;
 	}
 
 	/**
@@ -93,6 +193,7 @@ export class PaginationTracker
 		this.generation++;
 		this.loading = false;
 		this.loadingNewer = false;
+		this.clearFailures();
 	}
 
 	/**
@@ -138,6 +239,8 @@ export class PaginationTracker
 		this.hasMoreData = true;
 		this.newestId = null;
 		this.hasNewerData = false;
+		this.firstLoad = null;
+		this.filledHeight = 0;
 		this.resets++;
 		this.cancel();
 	}

@@ -110,7 +110,7 @@ describe('setupFetchCallback', () =>
 		const data = { xhr: { all: (params, callBack) => callBack(false) } };
 		const calls = [];
 		setupFetchCallback(data)(new PaginationTracker(), (...args) => calls.push(args));
-		expect(calls).toEqual([[[], null, true]]);
+		expect(calls).toEqual([[[], null, true, { status: 0, retryable: true, xhr: null, response: null }]]);
 	});
 
 	it('passes rows and cursor for a successful response', () =>

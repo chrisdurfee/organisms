@@ -20,6 +20,9 @@ import { List } from "./list.js";
  * @property {string} [props.containerClass] - The class to add to the scroll container.
  * @property {string} [props.cache] - The cache name to use.
  * @property {object|null} [props.emptyState] - The empty state to show when there are no items.
+ * @property {function|false} [props.errorState] - Returns the layout shown when the first page could not
+ *   be loaded, called with `(error, retry)`. Defaults to a short message with a "Try again" button
+ *   in lists with a skeleton or an emptyState. Pass `false` to show nothing.
  * @property {object} [props.skeleton] - Skeleton loader config `{ number, row }` shown before data loads.
  * @property {string} [props.minHeight] - A CSS min-height reserved while the first page loads
  *   (no skeleton) so content does not pop in. Off by default.
@@ -80,6 +83,8 @@ export const DataList = Atom((props) =>
 				class: props.class,
 				// @ts-ignore
 				emptyState: props.emptyState || null,
+				// @ts-ignore
+				errorState: props.errorState,
 				// @ts-ignore
 				skeleton: props.skeleton || null,
 				// @ts-ignore

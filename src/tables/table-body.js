@@ -1,6 +1,7 @@
 import { Tbody, Td, Tr } from '@base-framework/atoms';
 import { Builder, Component, Data } from '@base-framework/base';
 import { getSkeletonCount, List } from '../lists/list.js';
+import { LoadError } from '../lists/load-error.js';
 import { ChildHelper } from '../utils/child-helper.js';
 import { SkeletonTableRow } from './skeleton-table-row.js';
 
@@ -19,6 +20,9 @@ import { SkeletonTableRow } from './skeleton-table-row.js';
  *   colspan (the empty state falls back to the table header cell count).
  * @property {function} [emptyState] - Returns the layout shown when there are no rows. It is
  *   rendered inside a single full-width row (`tr.empty-state-row > td[colspan]`).
+ * @property {function|false} [errorState] - Returns the layout shown when the first page could not
+ *   be loaded, called with `(error, retry)`. It is rendered like the empty state. Defaults to a
+ *   short message with a "Try again" button; pass `false` to show nothing.
  * @property {boolean} [clone=true] - Deep-copies every batch of rows (the default). Pass `false`
  *   to use the row objects as given and keep one copy of the data in memory; the caller must
  *   not mutate them afterwards. Inherited by DataTableBody and ScrollableTableBody.
@@ -146,6 +150,119 @@ export class TableBody extends List
 	}
 
 	/**
+	 * A table always says when its rows could not be loaded, since its
+	 * header is on screen without them.
+	 *
+	 * @returns {function|null}
+	 */
+	getErrorState()
+	{
+		// @ts-ignore
+		const errorState = this.errorState;
+		if (typeof errorState === 'function')
+		{
+			return errorState;
+		}
+
+		return (errorState === false)? null : LoadError;
+	}
+
+	/**
+	 * Shows the error state in a full-width row.
+	 *
+	 * @param {object|null} error
+	 * @param {function} retry
+	 * @returns {void}
+	 */
+	showLoadError(error, retry)
+	{
+		// @ts-ignore
+		super.showLoadError(error, retry);
+		// @ts-ignore
+		if (!this.loadError || !this.listContainer)
+		{
+			return;
+		}
+
+		this.toggleEmptyState(false);
+		this.removeErrorRow();
+		// @ts-ignore
+		const layout = this.getErrorLayout();
+		if (layout)
+		{
+			// @ts-ignore
+			this.errorRow = this.addStateRow('error-state', layout, this.listContainer);
+		}
+	}
+
+	/**
+	 * Removes the error state row.
+	 *
+	 * @returns {void}
+	 */
+	clearLoadError()
+	{
+		// @ts-ignore
+		super.clearLoadError();
+		this.removeErrorRow();
+	}
+
+	/**
+	 * @returns {void}
+	 */
+	removeErrorRow()
+	{
+		// @ts-ignore
+		const row = this.errorRow;
+		if (row && row.parentNode)
+		{
+			ChildHelper.remove(row);
+		}
+		// @ts-ignore
+		this.errorRow = null;
+	}
+
+	/**
+	 * Adds a full-width row holding a state layout.
+	 *
+	 * @param {string} name - 'empty-state' or 'error-state'.
+	 * @param {object} content
+	 * @param {HTMLElement} tbody
+	 * @returns {Element|null}
+	 */
+	addStateRow(name, content, tbody)
+	{
+		const colspan = this.getEmptyStateColspan(tbody);
+		const layout = Tr({ class: `${name}-row`, [`data-${name}`]: 'true' }, [
+			// @ts-ignore
+			Td({ colspan, class: `${name}-cell` }, [content])
+		]);
+
+		// @ts-ignore
+		const frag = Builder.build(layout, null, this);
+		const row = frag.firstElementChild;
+		tbody.appendChild(frag);
+
+		/**
+		 * During the first render the tbody is not in its table yet,
+		 * so the header cells can only be counted once it is placed.
+		 */
+		if (colspan === null && row)
+		{
+			queueMicrotask(() =>
+			{
+				const count = this.getEmptyStateColspan(tbody);
+				const cell = row.firstElementChild;
+				if (count !== null && cell)
+				{
+					cell.setAttribute('colspan', String(count));
+				}
+			});
+		}
+		return row;
+	}
+
+	/**
 	 * Returns the onSet watcher that shows the empty state row, or null
 	 * when no emptyState is configured.
 	 *
@@ -218,35 +335,8 @@ export class TableBody extends List
 				return;
 			}
 
-			const colspan = this.getEmptyStateColspan(tbody);
-			const layout = Tr({ class: 'empty-state-row', 'data-empty-state': 'true' }, [
-				// @ts-ignore
-				Td({ colspan, class: 'empty-state-cell' }, [this.emptyState()])
-			]);
-
 			// @ts-ignore
-			const frag = Builder.build(layout, null, this);
-			const row = frag.firstElementChild;
-			tbody.appendChild(frag);
-			// @ts-ignore
-			this.emptyStateRow = row;
-
-			/**
-			 * During the first render the tbody is not in its table yet,
-			 * so the header cells can only be counted once it is placed.
-			 */
-			if (colspan === null && row)
-			{
-				queueMicrotask(() =>
-				{
-					const count = this.getEmptyStateColspan(tbody);
-					const cell = row.firstElementChild;
-					if (count !== null && cell)
-					{
-						cell.setAttribute('colspan', String(count));
-					}
-				});
-			}
+			this.emptyStateRow = this.addStateRow('empty-state', this.emptyState(), tbody);
 			return;
 		}
 

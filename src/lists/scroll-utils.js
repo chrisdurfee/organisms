@@ -1,3 +1,4 @@
+import { createLoadError, handleLoadFailure, hasRows } from "./load-failure.js";
 import { PaginationTracker } from "./pagination-tracker.js";
 
 /**
@@ -517,12 +518,14 @@ export const prependRows = (rows, tracker, list, newestId = null) =>
 /**
  * Set up a fetch callback for loading data.
  *
- * The callback is invoked as `callback(rows, lastCursor, failed)`. The
- * base XHR reports a network or HTTP error by passing `false` as the
- * response, which is surfaced as `failed = true` so the handlers can
- * keep the current rows instead of treating the failure as an empty
- * page. Custom `loadMoreItems` functions may pass the same third
- * argument to report their own failures.
+ * The callback is invoked as `callback(rows, lastCursor, failed, error)`.
+ * The base XHR reports a network or HTTP error by passing `false` as the
+ * response. That, and a body with `success: false`, is surfaced as
+ * `failed = true` so the handlers can keep the current rows and try
+ * again instead of treating the failure as an empty page. Custom
+ * `loadMoreItems` functions may pass the same third argument to report
+ * their own failures, and `{ retryable: false }` as the fourth when
+ * sending the request again would not help.
  *
  * @param {object} data
  * @param {string} [xhrMethod='all'] - The method name to call on data.xhr.
@@ -536,13 +539,14 @@ export const setupFetchCallback = (data, xhrMethod = 'all') =>
 		 * This will handle the result of the fetch.
 		 *
 		 * @param {object|null|false} response
+		 * @param {XMLHttpRequest|null} [xhr]
 		 * @returns {void}
 		 */
-		const resultCallback = (response) =>
+		const resultCallback = (response, xhr) =>
 		{
-			if (!response)
+			if (!response || response.success === false)
 			{
-				callback([], null, true);
+				callback([], null, true, createLoadError(response, xhr));
 				return;
 			}
 
@@ -651,27 +655,64 @@ export const fetchAndUpdate = (fetchCallback, tracker, list) =>
 export const fetchAndRefresh = (fetchCallback, tracker, list) =>
 {
 	tracker.cancel();
+	loadFirstPage(fetchCallback, tracker, list);
+};
+
+/**
+ * Requests the first page for fetchAndRefresh(). A retry calls this
+ * directly, so the failures in a row keep counting.
+ *
+ * @param {function} fetchCallback
+ * @param {PaginationTracker} tracker
+ * @param {object} list
+ * @returns {void}
+ */
+const loadFirstPage = (fetchCallback, tracker, list) =>
+{
 	tracker.loading = true;
 	const generation = tracker.generation;
+	const startedAt = performance.now();
+	let landed = false;
+
+	/**
+	 * Keep the current rows and pagination on failure. A list with
+	 * nothing to show tries again, then shows the error.
+	 *
+	 * @param {object|null} [error]
+	 * @returns {void}
+	 */
+	const onFailed = (error = null) =>
+	{
+		tracker.loading = false;
+		if (hasRows(list))
+		{
+			return;
+		}
+
+		handleLoadFailure({
+			tracker,
+			list,
+			error,
+			startedAt,
+			retry: () => loadFirstPage(fetchCallback, tracker, list)
+		});
+	};
 
 	const requestTracker = new PaginationTracker(tracker.initialOffset, tracker.limit);
-	invokeFetch(fetchCallback, requestTracker, (rows, lastCursor, failed = false) =>
+	invokeFetch(fetchCallback, requestTracker, (rows, lastCursor, failed = false, error = null) =>
 	{
 		if (!tracker.isCurrent(generation))
 		{
 			return;
 		}
 
-		/**
-		 * Keep the current rows and pagination on failure; only the
-		 * loading flag is released so the refresh can be retried.
-		 */
 		if (failed === true)
 		{
-			tracker.loading = false;
+			onFailed(error);
 			return;
 		}
 
+		landed = true;
 		tracker.reset();
 		list.reset();
 		updateRows(rows, tracker, list, lastCursor);
@@ -682,11 +723,13 @@ export const fetchAndRefresh = (fetchCallback, tracker, list) =>
 		{
 			tracker.updateNewest(newestId);
 		}
+		tracker.fill?.();
 	}, () =>
 	{
-		if (tracker.isCurrent(generation))
+		// An error thrown while the rows rendered is not a failed load.
+		if (!landed && tracker.isCurrent(generation))
 		{
-			tracker.loading = false;
+			onFailed();
 		}
 	});
 };
@@ -1102,6 +1145,58 @@ export const fetchAndPrepend = (fetchNewerCallback, tracker, list) =>
 };
 
 /**
+ * Loads another page when the rows do not fill the scroll container.
+ * Without it a first page shorter than the screen is a dead end: there
+ * is nothing to scroll, so no scroll event ever asks for page two.
+ *
+ * Stops when the list is as tall as the container, when a page did not
+ * make it taller, and for lists that scroll sideways.
+ *
+ * @param {HTMLElement|globalThis} container
+ * @param {PaginationTracker} tracker
+ * @param {function} getList
+ * @param {function} load
+ * @returns {void}
+ */
+const fillContainer = (container, tracker, getList, load) =>
+{
+	const generation = tracker.generation;
+	if (!tracker.canLoadMore())
+	{
+		return;
+	}
+
+	requestAnimationFrame(() =>
+	{
+		if (!tracker.isCurrent(generation) || tracker.loading || tracker.isWaiting() || !tracker.canLoadMore())
+		{
+			return;
+		}
+
+		const { clientHeight, scrollHeight } = getScrollMetrics(container);
+		if (!(clientHeight > 0) || scrollHeight > clientHeight + 1)
+		{
+			return;
+		}
+
+		const element = getList()?.listContainer;
+		if (!element || element.isConnected === false || element.scrollWidth > element.clientWidth + 1)
+		{
+			return;
+		}
+
+		const height = element.offsetHeight;
+		if (!(height > tracker.filledHeight) || height >= clientHeight)
+		{
+			return;
+		}
+
+		tracker.filledHeight = height;
+		load();
+	});
+};
+
+/**
  * Create a scroll event handler for the container.
  *
  * This handler ensures that loading is triggered only when the user is close
@@ -1140,8 +1235,180 @@ export const createScrollHandler = (container, tracker, fetchCallback, direction
 	// again), cascading the list toward the top. Only used for 'up'.
 	let cooldownUntil = 0;
 
+	/**
+	 * Requests the next page.
+	 *
+	 * @param {object} parent
+	 * @returns {void}
+	 */
+	const load = (parent) =>
+	{
+		tracker.loading = true;
+
+		/**
+		 * Remember which request this is and which list it was issued
+		 * for. A reset, refresh or destroy moves the tracker generation
+		 * on, and a replacement list can register under the same cache
+		 * name; in both cases the response belongs to a state that no
+		 * longer exists and must not be applied.
+		 */
+		const generation = tracker.generation;
+		const owner = peekListFromParent(parent, listCache);
+		const startedAt = performance.now();
+		let landed = false;
+
+		/**
+		 * @param {object} list
+		 * @param {object|null} [error]
+		 * @returns {void}
+		 */
+		const onFailed = (list, error = null) =>
+		{
+			tracker.loading = false;
+			handleLoadFailure({ tracker, list, error, startedAt, retry: () => load(parent) });
+		};
+
+		tracker.fill = () => fillContainer(container, tracker, () => peekListFromParent(parent, listCache), () => load(parent));
+
+		/**
+		 * The position this page is requested from, so the row
+		 * window can repeat the request after dropping the page.
+		 */
+		const request = { offset: tracker.currentOffset, cursor: tracker.lastCursor };
+
+		invokeFetch(fetchCallback, tracker, (rows, lastCursor, failed = false, error = null) =>
+		{
+			if (!tracker.isCurrent(generation))
+			{
+				return;
+			}
+
+			// Re-read the list reference here so it resolves after the async
+			// fetch completes. When BiDirectionalContainer is used inside an
+			// Atom (no intermediate Component scope), the child List Jot may
+			// not yet have registered itself as parent[listCache] at the time
+			// handleScroll is called synchronously during onCreated.
+			const list = getListFromParent(parent, listCache);
+
+			// Without a list reference (or with a different list than the
+			// one the request was for) there is nothing to update; release
+			// the loading flag so pagination is not permanently frozen.
+			if (!list || (owner && list !== owner))
+			{
+				tracker.loading = false;
+				return;
+			}
+
+			/**
+			 * A failed request is not an empty page: keep the current
+			 * rows (skipping the initial reset), leave hasMoreData alone
+			 * and release the flag so the load can be sent again. The
+			 * generation is not moved on, so an app that repeats the
+			 * request itself can still deliver the page here.
+			 */
+			if (failed === true)
+			{
+				onFailed(list, error);
+				return;
+			}
+
+			landed = true;
+			tracker.clearFailures();
+			const firstLoad = tracker.firstLoad;
+			tracker.firstLoad = null;
+			if (firstLoad)
+			{
+				firstLoad();
+			}
+
+			// Check if this is initial load BEFORE updating (which increments offset)
+			const isInitialLoad = tracker.currentOffset === tracker.initialOffset;
+
+			// Use appropriate update function based on direction
+			if (isUpDirection)
+			{
+				// For 'up' direction, pass the container to preserve scroll
+				// position and hold the loading flag until the restore has
+				// fully applied. Clearing it immediately lets the next scroll
+				// event from the same iOS momentum fling start another prepend
+				// before the position is corrected, cascading into the
+				// jump-to-top.
+				updateRowsAtTop(rows, tracker, list, lastCursor, container, () =>
+				{
+					// A reset during the restore frames owns the flag now.
+					if (!tracker.isCurrent(generation))
+					{
+						return;
+					}
+
+					/**
+					 * Trim once the scroll restore has settled: removing
+					 * the bottom rows earlier would shrink the height the
+					 * restore measures against.
+					 */
+					if (rowWindow && rows && rows.length > 0)
+					{
+						// @ts-ignore
+						rowWindow.record(list, request, rows.length);
+					}
+
+					// Arm the cooldown before releasing so the same fling's
+					// trailing scroll events can't immediately re-trigger.
+					cooldownUntil = performance.now() + 300;
+					tracker.loading = false;
+					tracker.fill?.();
+				});
+			}
+			else
+			{
+				updateRows(rows, tracker, list, lastCursor);
+				if (rowWindow && rows && rows.length > 0)
+				{
+					// @ts-ignore
+					rowWindow.record(list, request, rows.length);
+				}
+				tracker.loading = false;
+				tracker.fill?.();
+			}
+
+			/**
+			 * Set newestId from the initial page (both directions) so
+			 * forward pagination (fetchNew) never polls with a null
+			 * cursor, which could re-fetch and duplicate the first page.
+			 */
+			if (isInitialLoad)
+			{
+				const newestId = getNewestId(rows, list.key);
+				if (newestId !== null)
+				{
+					tracker.updateNewest(newestId);
+				}
+			}
+		}, () =>
+		{
+			if (!tracker.isCurrent(generation))
+			{
+				return;
+			}
+
+			// An error thrown while the rows rendered is not a failed load.
+			if (landed)
+			{
+				tracker.loading = false;
+				return;
+			}
+			onFailed(peekListFromParent(parent, listCache));
+		});
+	};
+
 	return (e, parent, callBack) =>
 	{
+		// A failed load is waiting to be sent again.
+		if (!callBack && tracker.isWaiting())
+		{
+			return;
+		}
+
 		const metrics = getScrollMetrics(container);
 
 		// Honor the post-prepend cooldown for scroll-triggered top loads only.
@@ -1177,131 +1444,12 @@ export const createScrollHandler = (container, tracker, fetchCallback, direction
 				return;
 			}
 
-			tracker.loading = true;
-
-			/**
-			 * Remember which request this is and which list it was issued
-			 * for. A reset, refresh or destroy moves the tracker generation
-			 * on, and a replacement list can register under the same cache
-			 * name; in both cases the response belongs to a state that no
-			 * longer exists and must not be applied.
-			 */
-			const generation = tracker.generation;
-			const owner = peekListFromParent(parent, listCache);
-
-			/**
-			 * The position this page is requested from, so the row
-			 * window can repeat the request after dropping the page.
-			 */
-			const request = { offset: tracker.currentOffset, cursor: tracker.lastCursor };
-
-			invokeFetch(fetchCallback, tracker, (rows, lastCursor, failed = false) =>
+			if (callBack)
 			{
-				if (!tracker.isCurrent(generation))
-				{
-					return;
-				}
+				tracker.firstLoad = callBack;
+			}
 
-				// Re-read the list reference here so it resolves after the async
-				// fetch completes. When BiDirectionalContainer is used inside an
-				// Atom (no intermediate Component scope), the child List Jot may
-				// not yet have registered itself as parent[listCache] at the time
-				// handleScroll is called synchronously during onCreated.
-				const list = getListFromParent(parent, listCache);
-
-				// Without a list reference (or with a different list than the
-				// one the request was for) there is nothing to update; release
-				// the loading flag so pagination is not permanently frozen.
-				if (!list || (owner && list !== owner))
-				{
-					tracker.loading = false;
-					return;
-				}
-
-				/**
-				 * A failed request is not an empty page: keep the current
-				 * rows (skipping the initial reset), leave hasMoreData alone
-				 * and release the flag so the next scroll can retry.
-				 */
-				if (failed === true)
-				{
-					tracker.loading = false;
-					return;
-				}
-
-				if (callBack)
-				{
-					callBack();
-				}
-
-				// Check if this is initial load BEFORE updating (which increments offset)
-				const isInitialLoad = tracker.currentOffset === tracker.initialOffset;
-
-				// Use appropriate update function based on direction
-				if (isUpDirection)
-				{
-					// For 'up' direction, pass the container to preserve scroll
-					// position and hold the loading flag until the restore has
-					// fully applied. Clearing it immediately lets the next scroll
-					// event from the same iOS momentum fling start another prepend
-					// before the position is corrected, cascading into the
-					// jump-to-top.
-					updateRowsAtTop(rows, tracker, list, lastCursor, container, () =>
-					{
-						// A reset during the restore frames owns the flag now.
-						if (!tracker.isCurrent(generation))
-						{
-							return;
-						}
-
-						/**
-						 * Trim once the scroll restore has settled: removing
-						 * the bottom rows earlier would shrink the height the
-						 * restore measures against.
-						 */
-						if (rowWindow && rows && rows.length > 0)
-						{
-							// @ts-ignore
-							rowWindow.record(list, request, rows.length);
-						}
-
-						// Arm the cooldown before releasing so the same fling's
-						// trailing scroll events can't immediately re-trigger.
-						cooldownUntil = performance.now() + 300;
-						tracker.loading = false;
-					});
-				}
-				else
-				{
-					updateRows(rows, tracker, list, lastCursor);
-					if (rowWindow && rows && rows.length > 0)
-					{
-						// @ts-ignore
-						rowWindow.record(list, request, rows.length);
-					}
-					tracker.loading = false;
-				}
-
-				/**
-				 * Set newestId from the initial page (both directions) so
-				 * forward pagination (fetchNew) never polls with a null
-				 * cursor, which could re-fetch and duplicate the first page.
-				 */
-				if (isInitialLoad)
-				{
-					const newestId = getNewestId(rows, list.key);
-					if (newestId !== null)
-					{
-						tracker.updateNewest(newestId);
-					}
-				}
-			}, () =>
-			{
-				if (tracker.isCurrent(generation))
-				{
-					tracker.loading = false;
-				}
-			});
+			load(parent);
 		}
 	};
 };
@@ -1321,8 +1469,82 @@ export const createScrollHandler = (container, tracker, fetchCallback, direction
  */
 export const createTableScrollHandler = (container, tracker, fetchCallback, threshold) =>
 {
+	/**
+	 * Requests the next page.
+	 *
+	 * @param {object} list
+	 * @returns {void}
+	 */
+	const load = (list) =>
+	{
+		tracker.loading = true;
+		const generation = tracker.generation;
+		const startedAt = performance.now();
+		let landed = false;
+
+		/**
+		 * @param {object} list
+		 * @param {object|null} [error]
+		 * @returns {void}
+		 */
+		const onFailed = (list, error = null) =>
+		{
+			tracker.loading = false;
+			handleLoadFailure({ tracker, list, error, startedAt, retry: () => load(list) });
+		};
+
+		tracker.fill = () => fillContainer(container, tracker, () => list, () => load(list));
+		invokeFetch(fetchCallback, tracker, (rows, lastCursor, failed = false, error = null) =>
+		{
+			// Superseded by a reset, refresh or destroy.
+			if (!tracker.isCurrent(generation))
+			{
+				return;
+			}
+
+			// Keep the current rows and try again. See createScrollHandler.
+			if (failed === true)
+			{
+				onFailed(list, error);
+				return;
+			}
+
+			landed = true;
+			tracker.clearFailures();
+			const firstLoad = tracker.firstLoad;
+			tracker.firstLoad = null;
+			if (firstLoad)
+			{
+				firstLoad();
+			}
+
+			updateRows(rows, tracker, list, lastCursor);
+			tracker.loading = false;
+			tracker.fill?.();
+		}, () =>
+		{
+			if (!tracker.isCurrent(generation))
+			{
+				return;
+			}
+
+			if (landed)
+			{
+				tracker.loading = false;
+				return;
+			}
+			onFailed(list);
+		});
+	};
+
 	return (e, list, callBack) =>
 	{
+		// A failed load is waiting to be sent again.
+		if (!callBack && tracker.isWaiting())
+		{
+			return;
+		}
+
 		const metrics = getScrollMetrics(container);
 
 		// Always fetch on the initial call.
@@ -1334,37 +1556,12 @@ export const createTableScrollHandler = (container, tracker, fetchCallback, thre
 				return;
 			}
 
-			tracker.loading = true;
-			const generation = tracker.generation;
-			invokeFetch(fetchCallback, tracker, (rows, lastCursor, failed = false) =>
+			if (callBack)
 			{
-				// Superseded by a reset, refresh or destroy.
-				if (!tracker.isCurrent(generation))
-				{
-					return;
-				}
+				tracker.firstLoad = callBack;
+			}
 
-				// Keep the current rows on failure so the next scroll can retry.
-				if (failed === true)
-				{
-					tracker.loading = false;
-					return;
-				}
-
-				if (callBack)
-				{
-					callBack();
-				}
-
-				updateRows(rows, tracker, list, lastCursor);
-				tracker.loading = false;
-			}, () =>
-			{
-				if (tracker.isCurrent(generation))
-				{
-					tracker.loading = false;
-				}
-			});
+			load(list);
 		}
 	};
 };

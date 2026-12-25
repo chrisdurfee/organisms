@@ -23,6 +23,9 @@ import { List } from "./list.js";
  * @property {boolean} [props.linkParent] - Whether to link the parent data.
  * @property {boolean} [props.persist] - Whether to keep items alive on destroy (resets cursor automatically).
  *   Defaults to inheriting from the parent scope; pass `false` to opt out.
+ * @property {function|false} [props.errorState] - Returns the layout shown when the first page could not
+ *   be loaded, called with `(error, retry)`. Defaults to a short message with a "Try again" button
+ *   in lists with a skeleton or an emptyState. Pass `false` to show nothing.
  * @property {object} [props.skeleton] - Skeleton loader config `{ number, row }` shown before data loads.
  * @property {number|function} [props.loadMoreThreshold] - Distance (px) from the trigger edge
  *   at which to prefetch the next page. Defaults to one viewport height.
@@ -101,6 +104,8 @@ export const ScrollableList = Atom((props) =>
 				class: props.class,
 				// @ts-ignore
 				emptyState: props.emptyState || null,
+				// @ts-ignore
+				errorState: props.errorState,
 				// @ts-ignore
 				skeleton: props.skeleton || null,
 				// @ts-ignore

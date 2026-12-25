@@ -164,10 +164,8 @@ describe('ScrollableList fetching', () =>
 		// @ts-ignore
 		expect(page.list.getRows().length).toBe(3);
 
-		// The failed page did not end pagination and the flag was released.
-		window.dispatchEvent(new Event('scroll'));
-		await flush();
-		expect(requests.length).toBe(3);
+		// The failed page did not end pagination, and is sent again after a delay.
+		await vi.waitFor(() => expect(requests.length).toBe(3), { timeout: 3000 });
 		expect(requests[2].offset).toBe(3);
 
 		requests[2].respond(makeRows(4, 3));
